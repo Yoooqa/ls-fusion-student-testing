@@ -1,0 +1,305 @@
+MODULE StudentTesting;
+
+REQUIRE System, Time;
+
+NAMESPACE StudentTesting;
+
+// --- Классы и таблицы ---
+
+CLASS Discipline 'Дисциплина';
+TABLE discipline(Discipline);
+name 'Название' = DATA ISTRING[200](Discipline);
+
+CLASS Teacher 'Преподаватель';
+TABLE teacher(Teacher);
+name 'ФИО' = DATA ISTRING[200](Teacher);
+
+CLASS Student 'Студент';
+TABLE student(Student);
+name 'ФИО' = DATA ISTRING[200](Student);
+
+CLASS Test 'Тест';
+TABLE test(Test);
+discipline 'Дисциплина' = DATA Discipline(Test);
+teacher 'Автор' = DATA Teacher(Test);
+title 'Название' = DATA ISTRING[300](Test);
+published 'Опубликован' = DATA BOOLEAN(Test);
+
+CLASS Question 'Вопрос';
+TABLE question(Question);
+test 'Тест' = DATA Test(Question);
+text 'Текст' = DATA ISTRING[2000](Question);
+number '№ в тесте' = DATA INTEGER(Question);
+
+CLASS AnswerOption 'Вариант ответа';
+TABLE answerOption(AnswerOption);
+question 'Вопрос' = DATA Question(AnswerOption);
+text 'Текст' = DATA ISTRING[500](AnswerOption);
+isCorrect 'Правильный' = DATA BOOLEAN(AnswerOption);
+
+CLASS TestAttempt 'Попытка';
+TABLE testAttempt(TestAttempt);
+student 'Студент' = DATA Student(TestAttempt);
+test 'Тест' = DATA Test(TestAttempt);
+startedAt 'Начало' = DATA DATETIME(TestAttempt);
+finishedAt 'Окончание' = DATA DATETIME(TestAttempt);
+score 'Балл, %' = DATA NUMERIC[6,2](TestAttempt);
+
+CLASS GivenAnswer 'Ответ в попытке';
+TABLE givenAnswer(GivenAnswer);
+attempt 'Попытка' = DATA TestAttempt(GivenAnswer);
+question 'Вопрос' = DATA Question(GivenAnswer);
+chosenOption 'Выбранный вариант' = DATA AnswerOption(GivenAnswer);
+
+questionText 'Текст вопроса' (GivenAnswer g) = text(question(g));
+questionNumber '№' (GivenAnswer g) = number(question(g));
+
+unansweredCount(TestAttempt a) = GROUP SUM 1 IF NOT chosenOption(GivenAnswer g) BY attempt(g);
+
+// --- Валидация: ровно один правильный вариант, если у вопроса есть варианты ---
+
+hasOptions(Question q) = GROUP SUM 1 IF question(AnswerOption o) == q;
+correctOptionsCount(Question q) = GROUP SUM 1 IF question(AnswerOption o) == q AND isCorrect(o);
+
+CONSTRAINT Question q IS Question AND hasOptions(q) > 0 AND correctOptionsCount(q) != 1
+    MESSAGE 'У каждого вопроса с вариантами должен быть ровно один правильный ответ';
+
+CONSTRAINT chosenOption(GivenAnswer g) AND question(chosenOption(g)) != question(g)
+    CHECKED BY chosenOption[GivenAnswer]
+    MESSAGE 'Выберите вариант, относящийся к этому вопросу';
+
+// --- Статистика (только завершённые попытки) ---
+
+isFinished(TestAttempt a) = finishedAt(a) IS DATETIME;
+
+testDiscipline 'Дисциплина' (TestAttempt a) = discipline(test(a));
+
+studentAttemptCount(Student s) = GROUP SUM 1 IF isFinished(TestAttempt a) BY student(a);
+studentScoreSum(Student s) = GROUP SUM score(TestAttempt a) IF isFinished(a) BY student(a);
+studentAvgScore(Student s) = IF studentAttemptCount(s) > 0 THEN
+    NUMERIC(studentScoreSum(s) / studentAttemptCount(s));
+
+disciplineAttemptCount(Discipline d) = GROUP SUM 1 IF isFinished(TestAttempt a) BY discipline(test(a));
+disciplineScoreSum(Discipline d) = GROUP SUM score(TestAttempt a) IF isFinished(a) BY discipline(test(a));
+disciplineAvgScore(Discipline d) = IF disciplineAttemptCount(d) > 0 THEN
+    NUMERIC(disciplineScoreSum(d) / disciplineAttemptCount(d));
+
+// --- Действие: завершить попытку (нужно выше, т.к. используется в форме) ---
+
+finishTestAttempt(TestAttempt a) {
+    IF NOT (a IS TestAttempt) THEN {
+        MESSAGE 'Нет активной попытки';
+    } ELSE IF finishedAt(a) THEN {
+        MESSAGE 'Попытка уже завершена';
+    } ELSE IF unansweredCount(a) > 0 THEN {
+        MESSAGE 'Ответьте на все вопросы';
+    } ELSE {
+        LOCAL correct = INTEGER();
+        LOCAL total = INTEGER();
+        FOR GivenAnswer g IS GivenAnswer AND attempt(g) == a DO {
+            total() <- total() + 1;
+            IF isCorrect(chosenOption(g)) THEN
+                correct() <- correct() + 1;
+        }
+        IF total() > 0 THEN {
+            score(a) <- NUMERIC(correct() * 100.0 / total());
+        } ELSE {
+            score(a) <- 0;
+        }
+        finishedAt(a) <- currentDateTime();
+        APPLY;
+        MESSAGE 'Тест завершён. Балл: ' + STRING(score(a)) + '%';
+    }
+}
+
+// --- Форма прохождения теста (нужна выше, т.к. используется в SHOW) ---
+
+FORM takeTest 'Прохождение теста'
+    OBJECTS a = TestAttempt PANEL
+    PROPERTIES(a) student, test, startedAt READONLY
+
+    OBJECTS g = GivenAnswer
+    PROPERTIES(g) questionNumber, questionText, chosenOption
+    FILTERS attempt(g) == a
+    ORDERS questionNumber(g)
+
+    PROPERTIES(a) 'Завершить тест' = finishTestAttempt
+;
+
+// --- Действия: начать и завершить попытку ---
+
+startTestAttempt(Student s, Test t) {
+    IF NOT (s IS Student) OR NOT (t IS Test) THEN {
+        MESSAGE 'Выберите студента и тест';
+    } ELSE IF NOT published(t) THEN {
+        MESSAGE 'Этот тест не опубликован для студентов';
+    } ELSE {
+        NEWSESSION {
+            NEW a = TestAttempt {
+                student(a) <- s;
+                test(a) <- t;
+                startedAt(a) <- currentDateTime();
+
+                FOR Question q IS Question AND test(q) == t ORDER number(q) DO {
+                    NEW g = GivenAnswer {
+                        attempt(g) <- a;
+                        question(g) <- q;
+                    }
+                }
+
+                SHOW takeTest OBJECTS a = a;
+            }
+        }
+    }
+}
+
+// --- Демо-данные ---
+
+seedDemoData() {
+    NEW d = Discipline {
+        name(d) <- 'Программирование';
+
+        NEW tea = Teacher {
+            name(tea) <- 'Сидорова Анна Петровна';
+
+            NEW st = Student {
+                name(st) <- 'Иванов Иван Иванович';
+
+                NEW tst = Test {
+                    discipline(tst) <- d;
+                    teacher(tst) <- tea;
+                    title(tst) <- 'Демо: основы БД';
+                    published(tst) <- TRUE;
+
+                    NEW q1 = Question {
+                        test(q1) <- tst;
+                        text(q1) <- 'Что такое первичный ключ?';
+                        number(q1) <- 1;
+
+                        NEW o11 = AnswerOption {
+                            question(o11) <- q1;
+                            text(o11) <- 'Уникальный идентификатор строки';
+                            isCorrect(o11) <- TRUE;
+                        }
+                        NEW o12 = AnswerOption {
+                            question(o12) <- q1;
+                            text(o12) <- 'Внешняя ссылка на файл';
+                            isCorrect(o12) <- NULL;
+                        }
+                        NEW o13 = AnswerOption {
+                            question(o13) <- q1;
+                            text(o13) <- 'Индекс для ускорения поиска';
+                            isCorrect(o13) <- NULL;
+                        }
+                    }
+
+                    NEW q2 = Question {
+                        test(q2) <- tst;
+                        text(q2) <- 'Зачем нужна нормализация?';
+                        number(q2) <- 2;
+
+                        NEW o21 = AnswerOption {
+                            question(o21) <- q2;
+                            text(o21) <- 'Уменьшить избыточность и аномалии обновления';
+                            isCorrect(o21) <- TRUE;
+                        }
+                        NEW o22 = AnswerOption {
+                            question(o22) <- q2;
+                            text(o22) <- 'Увеличить размер таблиц';
+                            isCorrect(o22) <- NULL;
+                        }
+                        NEW o23 = AnswerOption {
+                            question(o23) <- q2;
+                            text(o23) <- 'Заменить SQL на NoSQL';
+                            isCorrect(o23) <- NULL;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    APPLY;
+    MESSAGE 'Демо-данные созданы: дисциплина, преподаватель, студент, опубликованный тест с двумя вопросами.';
+}
+
+// --- Формы: справочники ---
+
+FORM disciplines 'Дисциплины'
+    OBJECTS d = Discipline
+    PROPERTIES(d) name
+    LIST Discipline OBJECT d
+;
+
+FORM teachers 'Преподаватели'
+    OBJECTS t = Teacher
+    PROPERTIES(t) name
+    LIST Teacher OBJECT t
+;
+
+FORM students 'Студенты'
+    OBJECTS s = Student
+    PROPERTIES(s) name
+    LIST Student OBJECT s
+;
+
+// --- Редактор теста (мастер–деталь: тест → вопросы → варианты), все тесты включая черновики ---
+
+FORM testEditor 'Тесты'
+    OBJECTS t = Test
+    PROPERTIES(t) discipline, teacher, title, published
+
+    OBJECTS q = Question
+    PROPERTIES(q) number, text
+    FILTERS test(q) == t
+
+    OBJECTS o = AnswerOption
+    PROPERTIES(o) text, isCorrect
+    FILTERS question(o) == q
+
+    EDIT Test OBJECT t
+    LIST Test OBJECT t
+;
+
+// --- Доступные тесты и прохождение ---
+
+FORM publishedTests 'Доступные тесты'
+    OBJECTS s = Student PANEL
+    OBJECTS t = Test
+    PROPERTIES(s) name
+    PROPERTIES(t) title, discipline
+    FILTERS published(t)
+    PROPERTIES(s, t) 'Начать тест' = startTestAttempt
+;
+
+// --- Результаты и статистика ---
+
+FORM attempts 'Попытки'
+    OBJECTS a = TestAttempt
+    PROPERTIES(a) student, test, testDiscipline, startedAt, finishedAt, score
+    LIST TestAttempt OBJECT a
+;
+
+FORM statistics 'Статистика'
+    OBJECTS s = Student PANEL
+    OBJECTS d = Discipline PANEL
+    PROPERTIES(s) name, studentAttemptCount, studentAvgScore
+    PROPERTIES(d) name, disciplineAttemptCount, disciplineAvgScore
+;
+
+// --- Навигатор ---
+
+NAVIGATOR {
+    NEW FOLDER studentTestingRoot 'Тестирование студентов' WINDOW toolbar {
+        NEW FOLDER refs 'Справочники' {
+            NEW disciplines;
+            NEW teachers;
+            NEW students;
+        }
+        NEW testEditor;
+        NEW publishedTests;
+        NEW attempts;
+        NEW statistics;
+        NEW ACTION seedDemoData;
+    }
+}
+
